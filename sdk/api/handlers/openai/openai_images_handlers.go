@@ -24,6 +24,7 @@ import (
 const (
 	defaultImagesMainModel = "gpt-5.4-mini"
 	defaultImagesToolModel = "gpt-image-2"
+	maxImagesRequestN      = 10
 )
 
 type imageCallResult struct {
@@ -173,6 +174,49 @@ func parseBoolField(raw string, fallback bool) bool {
 	}
 }
 
+func parseImagesNFromJSON(rawJSON []byte) (int, bool, string) {
+	v := gjson.GetBytes(rawJSON, "n")
+	if !v.Exists() {
+		return 1, false, ""
+	}
+	if v.Type != gjson.Number {
+		return 0, true, "Invalid request: n must be an integer between 1 and 10"
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(v.Raw), 10, 64)
+	if err != nil {
+		return 0, true, "Invalid request: n must be an integer between 1 and 10"
+	}
+	return validateImagesN(n)
+}
+
+func parseImagesNFromForm(raw string) (int, bool, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 1, false, ""
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, true, "Invalid request: n must be an integer between 1 and 10"
+	}
+	return validateImagesN(n)
+}
+
+func validateImagesN(n int64) (int, bool, string) {
+	if n < 1 || n > maxImagesRequestN {
+		return 0, true, "Invalid request: n must be an integer between 1 and 10"
+	}
+	return int(n), true, ""
+}
+
+func writeImagesInvalidRequest(c *gin.Context, message string) {
+	c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
+		Error: handlers.ErrorDetail{
+			Message: message,
+			Type:    "invalid_request_error",
+		},
+	})
+}
+
 func (h *OpenAIAPIHandler) ImagesGenerations(c *gin.Context) {
 	rawJSON, err := c.GetRawData()
 	if err != nil {
@@ -214,6 +258,15 @@ func (h *OpenAIAPIHandler) ImagesGenerations(c *gin.Context) {
 		responseFormat = "b64_json"
 	}
 	stream := gjson.GetBytes(rawJSON, "stream").Bool()
+	n, nSpecified, nErr := parseImagesNFromJSON(rawJSON)
+	if nErr != "" {
+		writeImagesInvalidRequest(c, nErr)
+		return
+	}
+	if stream && nSpecified && n > 1 {
+		writeImagesInvalidRequest(c, "Invalid request: stream=true with n > 1 is not supported")
+		return
+	}
 
 	tool := []byte(`{"type":"image_generation","action":"generate"}`)
 	tool, _ = sjson.SetBytes(tool, "model", imageModel)
@@ -249,7 +302,7 @@ func (h *OpenAIAPIHandler) ImagesGenerations(c *gin.Context) {
 		h.streamImagesFromResponses(c, responsesReq, responseFormat, "image_generation")
 		return
 	}
-	h.collectImagesFromResponses(c, responsesReq, responseFormat)
+	h.collectImagesFromResponses(c, responsesReq, responseFormat, n, nSpecified)
 }
 
 func (h *OpenAIAPIHandler) ImagesEdits(c *gin.Context) {
@@ -349,6 +402,15 @@ func (h *OpenAIAPIHandler) imagesEditsFromMultipart(c *gin.Context) {
 		responseFormat = "b64_json"
 	}
 	stream := parseBoolField(c.PostForm("stream"), false)
+	n, nSpecified, nErr := parseImagesNFromForm(c.PostForm("n"))
+	if nErr != "" {
+		writeImagesInvalidRequest(c, nErr)
+		return
+	}
+	if stream && nSpecified && n > 1 {
+		writeImagesInvalidRequest(c, "Invalid request: stream=true with n > 1 is not supported")
+		return
+	}
 
 	tool := []byte(`{"type":"image_generation","action":"edit"}`)
 	tool, _ = sjson.SetBytes(tool, "model", imageModel)
@@ -388,7 +450,7 @@ func (h *OpenAIAPIHandler) imagesEditsFromMultipart(c *gin.Context) {
 		h.streamImagesFromResponses(c, responsesReq, responseFormat, "image_edit")
 		return
 	}
-	h.collectImagesFromResponses(c, responsesReq, responseFormat)
+	h.collectImagesFromResponses(c, responsesReq, responseFormat, n, nSpecified)
 }
 
 func (h *OpenAIAPIHandler) imagesEditsFromJSON(c *gin.Context) {
@@ -469,6 +531,15 @@ func (h *OpenAIAPIHandler) imagesEditsFromJSON(c *gin.Context) {
 		responseFormat = "b64_json"
 	}
 	stream := gjson.GetBytes(rawJSON, "stream").Bool()
+	n, nSpecified, nErr := parseImagesNFromJSON(rawJSON)
+	if nErr != "" {
+		writeImagesInvalidRequest(c, nErr)
+		return
+	}
+	if stream && nSpecified && n > 1 {
+		writeImagesInvalidRequest(c, "Invalid request: stream=true with n > 1 is not supported")
+		return
+	}
 
 	tool := []byte(`{"type":"image_generation","action":"edit"}`)
 	tool, _ = sjson.SetBytes(tool, "model", imageModel)
@@ -494,7 +565,7 @@ func (h *OpenAIAPIHandler) imagesEditsFromJSON(c *gin.Context) {
 		h.streamImagesFromResponses(c, responsesReq, responseFormat, "image_edit")
 		return
 	}
-	h.collectImagesFromResponses(c, responsesReq, responseFormat)
+	h.collectImagesFromResponses(c, responsesReq, responseFormat, n, nSpecified)
 }
 
 func buildImagesResponsesRequest(prompt string, images []string, toolJSON []byte) []byte {
@@ -533,8 +604,11 @@ func buildImagesResponsesRequest(prompt string, images []string, toolJSON []byte
 	return req
 }
 
-func (h *OpenAIAPIHandler) collectImagesFromResponses(c *gin.Context, responsesReq []byte, responseFormat string) {
+func (h *OpenAIAPIHandler) collectImagesFromResponses(c *gin.Context, responsesReq []byte, responseFormat string, n int, limitResults bool) {
 	c.Header("Content-Type", "application/json")
+	if n <= 0 {
+		n = 1
+	}
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	cliCtx = handlers.WithDisallowFreeAuth(cliCtx)
@@ -544,17 +618,56 @@ func (h *OpenAIAPIHandler) collectImagesFromResponses(c *gin.Context, responsesR
 	if mainModel == "" {
 		mainModel = defaultImagesMainModel
 	}
-	dataChan, upstreamHeaders, errChan := h.ExecuteStreamWithAuthManager(cliCtx, "openai-response", mainModel, responsesReq, "")
 
-	out, errMsg := collectImagesFromResponsesStream(cliCtx, dataChan, errChan, responseFormat)
-	stopKeepAlive()
-	if errMsg != nil {
-		h.WriteErrorResponse(c, errMsg)
-		if errMsg.Error != nil {
-			cliCancel(errMsg.Error)
-		} else {
-			cliCancel(nil)
+	var allResults []imageCallResult
+	var createdAt int64
+	var usageRaw []byte
+	var firstMeta imageCallResult
+	var upstreamHeaders http.Header
+
+	requestLimit := 1
+	if limitResults && n > 1 {
+		requestLimit = n
+	}
+	for attempts := 0; attempts < requestLimit && (!limitResults || len(allResults) < n); attempts++ {
+		dataChan, headers, errChan := h.ExecuteStreamWithAuthManager(cliCtx, "openai-response", mainModel, responsesReq, "")
+		if upstreamHeaders == nil && headers != nil {
+			upstreamHeaders = headers
 		}
+
+		results, batchCreatedAt, batchUsageRaw, batchFirstMeta, errMsg := collectImageResultsFromResponsesStream(cliCtx, dataChan, errChan)
+		if errMsg != nil {
+			stopKeepAlive()
+			h.WriteErrorResponse(c, errMsg)
+			if errMsg.Error != nil {
+				cliCancel(errMsg.Error)
+			} else {
+				cliCancel(nil)
+			}
+			return
+		}
+
+		if createdAt <= 0 {
+			createdAt = batchCreatedAt
+		}
+		if len(allResults) == 0 {
+			firstMeta = batchFirstMeta
+		}
+		usageRaw = mergeImagesUsageRaw(usageRaw, batchUsageRaw)
+		for _, result := range results {
+			if limitResults && len(allResults) >= n {
+				break
+			}
+			allResults = append(allResults, result)
+		}
+	}
+
+	out, err := buildImagesAPIResponse(allResults, createdAt, usageRaw, firstMeta, responseFormat)
+	stopKeepAlive()
+	if err != nil {
+		errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusInternalServerError, Error: err}
+		h.WriteErrorResponse(c, errMsg)
+		cliCancel(err)
 		return
 	}
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
@@ -563,9 +676,21 @@ func (h *OpenAIAPIHandler) collectImagesFromResponses(c *gin.Context, responsesR
 }
 
 func collectImagesFromResponsesStream(ctx context.Context, data <-chan []byte, errs <-chan *interfaces.ErrorMessage, responseFormat string) ([]byte, *interfaces.ErrorMessage) {
+	results, createdAt, usageRaw, firstMeta, errMsg := collectImageResultsFromResponsesStream(ctx, data, errs)
+	if errMsg != nil {
+		return nil, errMsg
+	}
+	out, err := buildImagesAPIResponse(results, createdAt, usageRaw, firstMeta, responseFormat)
+	if err != nil {
+		return nil, &interfaces.ErrorMessage{StatusCode: http.StatusInternalServerError, Error: err}
+	}
+	return out, nil
+}
+
+func collectImageResultsFromResponsesStream(ctx context.Context, data <-chan []byte, errs <-chan *interfaces.ErrorMessage) ([]imageCallResult, int64, []byte, imageCallResult, *interfaces.ErrorMessage) {
 	acc := &sseFrameAccumulator{}
 
-	processFrame := func(frame []byte) ([]byte, bool, *interfaces.ErrorMessage) {
+	processFrame := func(frame []byte) ([]imageCallResult, int64, []byte, imageCallResult, bool, *interfaces.ErrorMessage) {
 		for _, line := range bytes.Split(frame, []byte("\n")) {
 			trimmed := bytes.TrimSpace(bytes.TrimRight(line, "\r"))
 			if len(trimmed) == 0 {
@@ -579,7 +704,7 @@ func collectImagesFromResponsesStream(ctx context.Context, data <-chan []byte, e
 				continue
 			}
 			if !json.Valid(payload) {
-				return nil, false, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("invalid SSE data JSON")}
+				return nil, 0, nil, imageCallResult{}, false, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("invalid SSE data JSON")}
 			}
 
 			if gjson.GetBytes(payload, "type").String() != "response.completed" {
@@ -588,49 +713,122 @@ func collectImagesFromResponsesStream(ctx context.Context, data <-chan []byte, e
 
 			results, createdAt, usageRaw, firstMeta, err := extractImagesFromResponsesCompleted(payload)
 			if err != nil {
-				return nil, false, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err}
+				return nil, 0, nil, imageCallResult{}, false, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err}
 			}
 			if len(results) == 0 {
-				return nil, false, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("upstream did not return image output")}
+				return nil, 0, nil, imageCallResult{}, false, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("upstream did not return image output")}
 			}
-			out, err := buildImagesAPIResponse(results, createdAt, usageRaw, firstMeta, responseFormat)
-			if err != nil {
-				return nil, false, &interfaces.ErrorMessage{StatusCode: http.StatusInternalServerError, Error: err}
-			}
-			return out, true, nil
+			return results, createdAt, usageRaw, firstMeta, true, nil
 		}
-		return nil, false, nil
+		return nil, 0, nil, imageCallResult{}, false, nil
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, &interfaces.ErrorMessage{StatusCode: http.StatusRequestTimeout, Error: ctx.Err()}
+			return nil, 0, nil, imageCallResult{}, &interfaces.ErrorMessage{StatusCode: http.StatusRequestTimeout, Error: ctx.Err()}
 		case errMsg, ok := <-errs:
 			if ok && errMsg != nil {
-				return nil, errMsg
+				return nil, 0, nil, imageCallResult{}, errMsg
 			}
 			errs = nil
 		case chunk, ok := <-data:
 			if !ok {
 				for _, frame := range acc.Flush() {
-					if out, done, errMsg := processFrame(frame); errMsg != nil {
-						return nil, errMsg
+					if results, createdAt, usageRaw, firstMeta, done, errMsg := processFrame(frame); errMsg != nil {
+						return nil, 0, nil, imageCallResult{}, errMsg
 					} else if done {
-						return out, nil
+						return results, createdAt, usageRaw, firstMeta, nil
 					}
 				}
-				return nil, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("stream disconnected before completion")}
+				return nil, 0, nil, imageCallResult{}, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("stream disconnected before completion")}
 			}
 			for _, frame := range acc.AddChunk(chunk) {
-				if out, done, errMsg := processFrame(frame); errMsg != nil {
-					return nil, errMsg
+				if results, createdAt, usageRaw, firstMeta, done, errMsg := processFrame(frame); errMsg != nil {
+					return nil, 0, nil, imageCallResult{}, errMsg
 				} else if done {
-					return out, nil
+					return results, createdAt, usageRaw, firstMeta, nil
 				}
 			}
 		}
 	}
+}
+
+func mergeImagesUsageRaw(accumulated []byte, next []byte) []byte {
+	if len(next) == 0 || !json.Valid(next) {
+		return accumulated
+	}
+	if len(accumulated) == 0 || !json.Valid(accumulated) {
+		return append([]byte(nil), next...)
+	}
+
+	dst, ok := decodeImagesUsageObject(accumulated)
+	if !ok {
+		return append([]byte(nil), next...)
+	}
+	src, ok := decodeImagesUsageObject(next)
+	if !ok {
+		return accumulated
+	}
+
+	mergeImagesUsageObject(dst, src)
+	out, err := json.Marshal(dst)
+	if err != nil {
+		return accumulated
+	}
+	return out
+}
+
+func decodeImagesUsageObject(raw []byte) (map[string]any, bool) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+
+	var obj map[string]any
+	if err := decoder.Decode(&obj); err != nil || obj == nil {
+		return nil, false
+	}
+	return obj, true
+}
+
+func mergeImagesUsageObject(dst map[string]any, src map[string]any) {
+	for key, srcValue := range src {
+		dstValue, exists := dst[key]
+		if !exists {
+			dst[key] = srcValue
+			continue
+		}
+
+		srcMap, srcIsMap := srcValue.(map[string]any)
+		dstMap, dstIsMap := dstValue.(map[string]any)
+		if srcIsMap && dstIsMap {
+			mergeImagesUsageObject(dstMap, srcMap)
+			continue
+		}
+
+		srcNumber, srcIsNumber := srcValue.(json.Number)
+		dstNumber, dstIsNumber := dstValue.(json.Number)
+		if srcIsNumber && dstIsNumber {
+			dst[key] = addImagesUsageNumber(dstNumber, srcNumber)
+		}
+	}
+}
+
+func addImagesUsageNumber(a json.Number, b json.Number) json.Number {
+	if ai, errA := a.Int64(); errA == nil {
+		if bi, errB := b.Int64(); errB == nil {
+			return json.Number(strconv.FormatInt(ai+bi, 10))
+		}
+	}
+
+	af, errA := strconv.ParseFloat(a.String(), 64)
+	if errA != nil {
+		return b
+	}
+	bf, errB := strconv.ParseFloat(b.String(), 64)
+	if errB != nil {
+		return a
+	}
+	return json.Number(strconv.FormatFloat(af+bf, 'f', -1, 64))
 }
 
 func extractImagesFromResponsesCompleted(payload []byte) (results []imageCallResult, createdAt int64, usageRaw []byte, firstMeta imageCallResult, err error) {
